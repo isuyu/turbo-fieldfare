@@ -1,0 +1,169 @@
+name: Release Mac App
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.11.0 or v0.11.0-mac.1)'
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve checkout ref
+        id: ref
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "checkout_ref=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "checkout_ref=${{ github.ref }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.checkout_ref }}
+          fetch-depth: 0
+
+      - name: Report toolchain
+        run: |
+          uname -m
+          sw_vers
+          swift --version
+
+      - name: Resolve and validate version and release tag
+        id: version
+        run: |
+          APP_VERSION=$(ruby -e '
+            src = File.read("Sources/TurboFieldfareApp/MacPresentation/AboutPanelPresentation.swift")
+            puts src[/fallbackShortVersion\s*=\s*"([0-9]+(?:\.[0-9]+)+)"/, 1] || abort("fallbackShortVersion not found")
+          ')
+          if [ -n "${{ inputs.tag }}" ]; then
+            RELEASE_TAG="${{ inputs.tag }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+          else
+            RELEASE_TAG="v${APP_VERSION}"
+          fi
+          case "$RELEASE_TAG" in
+            "v${APP_VERSION}")
+              ;;
+            "v${APP_VERSION}-mac."*)
+              REV="${RELEASE_TAG#v${APP_VERSION}-mac.}"
+              case "$REV" in
+                ''|*[!0-9]*)
+                  echo "Invalid mac build revision in tag: $RELEASE_TAG" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "Tag '$RELEASE_TAG' does not match app version 'v${APP_VERSION}' (or 'v${APP_VERSION}-mac.<N>')." >&2
+              exit 1
+              ;;
+          esac
+          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "archive_name=TurboFieldfare-${RELEASE_TAG}-arm64.zip" >> "$GITHUB_OUTPUT"
+          echo "Resolved APP_VERSION=$APP_VERSION RELEASE_TAG=$RELEASE_TAG"
+
+      - name: Run build and updater guards
+        run: |
+          ruby Scripts/check_swiftui_macros.rb --self-test
+          ruby Scripts/tests/build_app_test.rb
+          Scripts/test.sh --filter 'AppReleaseVersionTests|AppUpdateGitHubParserTests|AppUpdateControllerTests|AppUpdateInstallerTests|AboutPanelPresentationTests'
+
+      - name: Build macOS app bundle
+        env:
+          TURBO_FIELDFARE_UPDATE_REPO: ${{ github.repository }}
+          TURBO_FIELDFARE_RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+        run: Scripts/build_app.sh
+
+      - name: Package release archive and SHA-256 checksum
+        run: |
+          ARCHIVE="${{ steps.version.outputs.archive_name }}"
+          rm -f "dist/$ARCHIVE" "dist/$ARCHIVE.sha256"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/TurboFieldfare.app "dist/$ARCHIVE"
+          (cd dist && shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256")
+          cat "dist/$ARCHIVE.sha256"
+
+      - name: Smoke-test extracted archive
+        run: |
+          ARCHIVE="${{ steps.version.outputs.archive_name }}"
+          TMPDIR_TEST=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR_TEST"' EXIT
+          cp "dist/$ARCHIVE" "dist/$ARCHIVE.sha256" "$TMPDIR_TEST/"
+          (cd "$TMPDIR_TEST" && shasum -a 256 -c "$ARCHIVE.sha256")
+          /usr/bin/ditto -x -k "$TMPDIR_TEST/$ARCHIVE" "$TMPDIR_TEST/extracted"
+          APP="$TMPDIR_TEST/extracted/TurboFieldfare.app"
+          if [ -d "$APP/TurboFieldfare_TurboFieldfare.bundle" ]; then
+            for BIN in TurboFieldfareMac TurboFieldfareDecodeService; do
+              cp "$APP/Contents/MacOS/$BIN" "$TMPDIR_TEST/$BIN"
+              /usr/bin/codesign --verify "$TMPDIR_TEST/$BIN"
+            done
+          else
+            /usr/bin/codesign --verify --strict "$APP"
+          fi
+          "$APP/Contents/MacOS/TurboFieldfareMac" --check-resources
+          "$APP/Contents/MacOS/TurboFieldfareDecodeService" --check-resources
+
+      - name: Compose release notes
+        run: |
+          APP_VERSION="${{ steps.version.outputs.app_version }}"
+          RELEASE_TAG="${{ steps.version.outputs.release_tag }}"
+          ARCHIVE="${{ steps.version.outputs.archive_name }}"
+          SHA=$(awk '{print $1}' "dist/$ARCHIVE.sha256")
+          UPSTREAM_NOTES=$(curl -fsSL "https://api.github.com/repos/drumih/turbo-fieldfare/releases/tags/${APP_VERSION}" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("body") or "").strip())' 2>/dev/null || true)
+          {
+            echo "## TurboFieldfare ${RELEASE_TAG} (macOS arm64)"
+            echo ""
+            echo "Prebuilt macOS app bundle compiled from \`${{ github.repository }}\` with built-in GitHub Releases auto-update."
+            echo ""
+            echo "- **Archive:** \`${ARCHIVE}\`"
+            echo "- **SHA-256:** \`${SHA}\`"
+            echo "- **Requirements:** Apple Silicon Mac, macOS 26+"
+            echo ""
+            echo "### Install / Update"
+            echo "Existing installations with the built-in updater can update directly via **TurboFieldfare → Check for Updates…**."
+            echo "For a fresh install, download \`${ARCHIVE}\`, unzip it, and move \`TurboFieldfare.app\` to \`/Applications\`."
+            if [ -n "$UPSTREAM_NOTES" ]; then
+              echo ""
+              echo "---"
+              echo "### Upstream release notes (${APP_VERSION})"
+              echo ""
+              echo "$UPSTREAM_NOTES"
+            fi
+          } > dist/RELEASE_NOTES.md
+
+      - name: Publish GitHub Release
+        run: |
+          RELEASE_TAG="${{ steps.version.outputs.release_tag }}"
+          ARCHIVE="dist/${{ steps.version.outputs.archive_name }}"
+          CHECKSUM="${ARCHIVE}.sha256"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --title "TurboFieldfare ${RELEASE_TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+            gh release upload "$RELEASE_TAG" "$ARCHIVE" "$CHECKSUM" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$ARCHIVE" "$CHECKSUM" \
+              --title "TurboFieldfare ${RELEASE_TAG}" \
+              --notes-file dist/RELEASE_NOTES.md
+          fi

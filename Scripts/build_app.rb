@@ -17,6 +17,8 @@ module LocalMacApp
   end
 
   def self.version
+    override = ENV['TURBO_FIELDFARE_APP_VERSION'].to_s.strip
+    return override if override.match?(/\A[0-9]+(?:\.[0-9]+)+\z/)
     source = File.read(File.join(ROOT, 'Sources/TurboFieldfareApp/MacPresentation/AboutPanelPresentation.swift'))
     source[/fallbackShortVersion\s*=\s*"([0-9]+(?:\.[0-9]+)+)"/, 1] || raise('About fallback version is missing')
   end
@@ -99,12 +101,19 @@ module LocalMacApp
     end
     run('/usr/bin/iconutil', '-c', 'icns', iconset, '-o', File.join(resources, 'TurboFieldfare.icns'))
     FileUtils.rm_r(iconset)
+    app_version = version
+    update_repo = ENV.fetch('TURBO_FIELDFARE_UPDATE_REPO', 'isuyu/turbo-fieldfare').strip
+    update_repo = 'isuyu/turbo-fieldfare' if update_repo.empty?
+    release_tag = ENV['TURBO_FIELDFARE_RELEASE_TAG'].to_s.strip
+    release_tag = "v#{app_version}" if release_tag.empty?
     values = {
       'CFBundleExecutable' => 'TurboFieldfareMac', 'CFBundleIdentifier' => 'com.turbofieldfare.mac',
       'CFBundleName' => 'TurboFieldfare', 'CFBundleDisplayName' => 'TurboFieldfare',
-      'CFBundlePackageType' => 'APPL', 'CFBundleShortVersionString' => version,
-      'CFBundleVersion' => version, 'LSMinimumSystemVersion' => '26.0',
-      'CFBundleIconFile' => 'TurboFieldfare.icns', 'NSHighResolutionCapable' => true
+      'CFBundlePackageType' => 'APPL', 'CFBundleShortVersionString' => app_version,
+      'CFBundleVersion' => app_version, 'LSMinimumSystemVersion' => '26.0',
+      'CFBundleIconFile' => 'TurboFieldfare.icns', 'NSHighResolutionCapable' => true,
+      'TurboFieldfareUpdateRepository' => update_repo,
+      'TurboFieldfareReleaseTag' => release_tag
     }
     entries = values.map { |key, value| "<key>#{key}</key>" + (value == true ? '<true/>' : "<string>#{CGI.escapeHTML(value)}</string>") }.join("\n")
     File.write(File.join(stage, 'Contents/Info.plist'), <<~PLIST)

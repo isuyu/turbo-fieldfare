@@ -1,0 +1,118 @@
+name: Sync Upstream & Release
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-sync:
+    runs-on: ubuntu-latest
+    outputs:
+      needs_release: ${{ steps.sync.outputs.needs_release }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+    steps:
+      - name: Check upstream latest release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          UPSTREAM_JSON=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: turbofieldfare-upstream-sync" \
+            "https://api.github.com/repos/drumih/turbo-fieldfare/releases/latest")
+          UPSTREAM_TAG=$(printf '%s' "$UPSTREAM_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')
+          UPSTREAM_VERSION="${UPSTREAM_TAG#v}"
+          FORK_TAG="v${UPSTREAM_VERSION}"
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "upstream_version=$UPSTREAM_VERSION" >> "$GITHUB_OUTPUT"
+          echo "fork_tag=$FORK_TAG" >> "$GITHUB_OUTPUT"
+          echo "Upstream latest: $UPSTREAM_TAG -> fork tag: $FORK_TAG"
+
+          HAS_ASSET=$(gh api "repos/${{ github.repository }}/releases/tags/${FORK_TAG}" \
+            --jq '.assets[]?.name' 2>/dev/null | grep -E '^TurboFieldfare-.*-arm64\.zip$' || true)
+          if [ -n "$HAS_ASSET" ]; then
+            echo "already_released=true" >> "$GITHUB_OUTPUT"
+            echo "Fork release $FORK_TAG already has macOS asset: $HAS_ASSET"
+          else
+            echo "already_released=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout fork main
+        if: steps.upstream.outputs.already_released == 'false'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream tag and push release tag
+        id: sync
+        if: steps.upstream.outputs.already_released == 'false'
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.upstream_tag }}
+          UPSTREAM_VERSION: ${{ steps.upstream.outputs.upstream_version }}
+          FORK_TAG: ${{ steps.upstream.outputs.fork_tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch --no-tags https://github.com/drumih/turbo-fieldfare.git "refs/tags/${UPSTREAM_TAG}"
+          if ! git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            if ! git merge --no-edit FETCH_HEAD; then
+              echo "::error::Merge conflict while syncing upstream ${UPSTREAM_TAG}. Resolve locally and push tag ${FORK_TAG}."
+              exit 1
+            fi
+            CHANGED_WORKFLOWS=$(git diff --name-only ORIG_HEAD HEAD -- .github/workflows/ || true)
+            if [ -n "$CHANGED_WORKFLOWS" ]; then
+              echo "::error::Upstream ${UPSTREAM_TAG} modified workflow files ($CHANGED_WORKFLOWS). GITHUB_TOKEN cannot push workflow changes; sync manually."
+              exit 1
+            fi
+          else
+            echo "Upstream ${UPSTREAM_TAG} is already merged into main."
+          fi
+
+          # If upstream is in its post-tag bump window, align fallbackShortVersion.
+          ruby -e '
+            path = "Sources/TurboFieldfareApp/MacPresentation/AboutPanelPresentation.swift"
+            target = ENV.fetch("UPSTREAM_VERSION")
+            src = File.read(path)
+            current = src[/fallbackShortVersion\s*=\s*"([0-9]+(?:\.[0-9]+)+)"/, 1] || abort("fallbackShortVersion missing")
+            cmp = ->(a, b) {
+              la = a.split(".").map(&:to_i)
+              lb = b.split(".").map(&:to_i)
+              n = [la.length, lb.length].max
+              (0...n).each { |i| r = (la[i] || 0) <=> (lb[i] || 0); return r unless r == 0 }
+              0
+            }
+            if cmp.call(current, target) < 0
+              updated = src.sub(/fallbackShortVersion\s*=\s*"#{Regexp.escape(current)}"/, "fallbackShortVersion = \"#{target}\"")
+              File.write(path, updated)
+              puts "Updated fallbackShortVersion from #{current} to #{target}"
+            end
+          '
+
+          if ! git diff --quiet; then
+            git add Sources/TurboFieldfareApp/MacPresentation/AboutPanelPresentation.swift
+            git commit -m "chore: align fallbackShortVersion with ${FORK_TAG}"
+          fi
+
+          git push origin main
+          if ! git ls-remote --tags origin "refs/tags/${FORK_TAG}" | grep -q "refs/tags/${FORK_TAG}"; then
+            git tag -a "$FORK_TAG" -m "TurboFieldfare ${FORK_TAG}"
+            git push origin "refs/tags/${FORK_TAG}"
+          fi
+
+          echo "needs_release=true" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$FORK_TAG" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: check-and-sync
+    if: needs.check-and-sync.outputs.needs_release == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.check-and-sync.outputs.release_tag }}
+    permissions:
+      contents: write

@@ -99,6 +99,7 @@ private final class ForegroundAppDelegate: NSObject, NSApplicationDelegate {
 struct TurboFieldfareMacApp: App {
     @NSApplicationDelegateAdaptor private var appDelegate: ForegroundAppDelegate
     @StoredState private var model: AppModel
+    @StoredState private var updater: AppUpdateController
 
     init() {
         if CommandLine.arguments.contains("--check-resources") {
@@ -124,18 +125,26 @@ struct TurboFieldfareMacApp: App {
             visionRuntimeSupported: AppModel.currentDeviceSupportsVisionRuntime,
             settingsPersistenceEnabled: true)
         _model = StoredState(initialValue: model)
+        let currentVersion = AppReleaseVersion.current(
+            infoDictionary: Bundle.main.infoDictionary,
+            fallbackShortVersion: AboutPanelPresentation.fallbackShortVersion)
+        _updater = StoredState(initialValue: AppUpdateController(currentVersion: currentVersion))
         MainActor.assumeIsolated { ForegroundAppDelegate.model = model }
     }
 
     var body: some Scene {
         Window("TurboFieldfare", id: "main") {
-            RootView(model: model)
+            RootView(model: model, updater: updater)
                 // The three columns at their minimums, plus their dividers.
                 .frame(minWidth: 1112, minHeight: 560)
                 // Once, when the window first appears: the setting is read
                 // from disk in init, and loadModelAtLaunchIfEnabled ignores a
                 // model that is missing or already busy.
                 .task { model.loadModelAtLaunchIfEnabled() }
+                .task { await updater.performAutomaticLaunchCheckIfNeeded() }
+                .sheet(isPresented: Bindable(updater).isUpdateSheetPresented) {
+                    UpdateSheetView(updater: updater, model: model)
+                }
                 .sheet(item: Bindable(model).existingModelReview) { review in
                     ExistingModelSelectionView(model: model, review: review)
                         .id(review.id)
@@ -196,6 +205,11 @@ struct TurboFieldfareMacApp: App {
                             icon: MacAppIcon.load()))
                 }
             }
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    updater.checkForUpdates(userInitiated: true)
+                }
+            }
             CommandMenu("Generation") {
                 Button("Cancel Generation") { model.cancel() }
                     .keyboardShortcut(".", modifiers: .command)
@@ -249,6 +263,11 @@ struct TurboFieldfareMacApp: App {
                     Text("Hide").tag(false)
                 }
                 Picker("Load Model At Launch", selection: loadModelOnLaunchBinding) {
+                    Text("Off").tag(false)
+                    Text("On").tag(true)
+                }
+                Divider()
+                Picker("Automatic Updates", selection: autoCheckUpdatesBinding) {
                     Text("Off").tag(false)
                     Text("On").tag(true)
                 }
@@ -323,6 +342,14 @@ struct TurboFieldfareMacApp: App {
             model.loadModelOnLaunch
         } set: { enabled in
             model.setLoadModelOnLaunch(enabled)
+        }
+    }
+
+    private var autoCheckUpdatesBinding: Binding<Bool> {
+        Binding {
+            updater.automaticallyChecksForUpdates
+        } set: { enabled in
+            updater.automaticallyChecksForUpdates = enabled
         }
     }
 

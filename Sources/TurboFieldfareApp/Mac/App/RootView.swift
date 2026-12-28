@@ -4,6 +4,7 @@ import SwiftUI
 
 struct RootView: View {
     let model: AppModel
+    let updater: AppUpdateController
     @StoredState private var conversationChromeHeight: CGFloat = 0
 
     var body: some View {
@@ -127,6 +128,7 @@ struct RootView: View {
     private var primaryContent: some View {
         VStack(spacing: 0) {
             StatusHUDView(model: model)
+            UpdateBannerView(updater: updater)
 
             Group {
                 if model.requiresModelInstallation {
